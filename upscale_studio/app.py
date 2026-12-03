@@ -37,6 +37,9 @@ def main() -> int:
     if icon:
         app.setWindowIcon(QIcon(str(icon)))
 
+    if "--selftest" in sys.argv:
+        return _selftest(app)
+
     from .gui.style import QSS, apply_palette
     apply_palette(app)
     app.setStyleSheet(QSS)
@@ -64,3 +67,41 @@ def main() -> int:
     rc = app.exec()
     lock.unlock()
     return rc
+
+
+def _selftest(app: QApplication) -> int:
+    """Used by the build: load every module the app needs inside the frozen exe.
+
+    UpscaleStudio.exe --selftest <report.txt>   (exit code 0 = OK)
+    """
+    import traceback
+    i = sys.argv.index("--selftest")
+    report = Path(sys.argv[i + 1]) if len(sys.argv) > i + 1 else None
+    lines, ok = [], True
+    try:
+        from PySide6.QtMultimedia import QMediaPlayer  # noqa: F401
+        from .gui import library_page, main_window, upscale_page, widgets  # noqa: F401
+        from .gui.style import QSS
+        from .media import run
+        app.setStyleSheet(QSS)
+        player = widgets.VideoPlayer()
+        player.release()
+        lines.append("gui modules + multimedia: OK")
+        tools = find_tools()
+        lines.append(f"tools: {tools}")
+        if not tools.ok:
+            ok = False
+            lines.append("MISSING: " + ", ".join(tools.missing))
+        else:
+            for exe in (tools.ffmpeg, tools.ffprobe):
+                r = run([exe, "-version"], timeout=60)
+                first = r.stdout.decode("utf-8", "replace").splitlines()[:1]
+                lines.append(f"{exe.name}: rc={r.returncode} {first}")
+                ok &= r.returncode == 0
+    except Exception:  # noqa: BLE001
+        ok = False
+        lines.append(traceback.format_exc())
+    lines.append("SELFTEST " + ("PASSED" if ok else "FAILED"))
+    if report:
+        report.write_text("\n".join(lines), encoding="utf-8")
+    return 0 if ok else 1

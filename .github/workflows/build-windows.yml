@@ -28,10 +28,14 @@ jobs:
           xcopy /E /I /Y /Q tools dist\UpscaleStudio\tools
           copy README.md dist\UpscaleStudio\README.md
         shell: cmd
-      - name: Smoke test (frozen app finds its tools)
+      - name: Self-test the built exe (imports, video player, FFmpeg)
+        shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          python -c "import os,sys; sys.path.insert(0,'.'); os.environ['UPSCALE_STUDIO_TOOLS']=r'dist\UpscaleStudio\tools'; from upscale_studio.paths import find_tools; t=find_tools(); print(t); assert t.ok"
+          $p = Start-Process -FilePath "dist\UpscaleStudio\UpscaleStudio.exe" -ArgumentList "--selftest","$PWD\selftest.txt" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "Self-test hung (probably an error dialog)" }
+          if (Test-Path selftest.txt) { Get-Content selftest.txt } else { throw "No self-test report" }
+          if ($p.ExitCode -ne 0) { throw "Self-test failed (exit $($p.ExitCode))" }
       - uses: actions/upload-artifact@v4
         with:
           name: UpscaleStudio-win64
