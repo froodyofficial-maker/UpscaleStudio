@@ -1,0 +1,8 @@
+.venv/
+build/downloads/
+build/UpscaleStudio/
+dist/
+tools/
+__pycache__/
+*.pyc
+*.zip

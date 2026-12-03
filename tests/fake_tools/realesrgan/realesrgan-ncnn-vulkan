@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Test stand-in for realesrgan-ncnn-vulkan: same CLI, Lanczos resize instead of AI."""
+import argparse, os, sys, time
+from pathlib import Path
+from PIL import Image
+ap = argparse.ArgumentParser()
+for a in ("-i", "-o", "-n", "-s", "-m", "-g", "-t", "-f", "-j"):
+    ap.add_argument(a)
+ap.add_argument("-x", action="store_true")
+a = ap.parse_args()
+print("[0 Fake Test GPU]  queueC=2[8]  queueG=0[16]  queueT=1[2]", file=sys.stderr)
+delay = float(os.environ.get("FAKE_RESR_DELAY", "0"))
+s = int(a.s)
+src, dst = Path(a.i), Path(a.o)
+files = sorted(src.iterdir()) if src.is_dir() else [src]
+if src.is_dir():
+    dst.mkdir(parents=True, exist_ok=True)
+for f in files:
+    im = Image.open(f).convert("RGB")
+    out = im.resize((im.width * s, im.height * s), Image.LANCZOS)
+    target = dst / (f.stem + "." + (a.f or "png")) if src.is_dir() else dst
+    out.save(target)
+    print("100.00%", file=sys.stderr)
+    time.sleep(delay)

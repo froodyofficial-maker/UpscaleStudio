@@ -1,0 +1,38 @@
+# Optional: build the .exe on GitHub's free Windows runners instead of your PC.
+# Push this repo to GitHub, open Actions -> "Build Windows app" -> Run workflow,
+# then download the UpscaleStudio-win64 artifact.
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python packages
+        run: python -m pip install -r requirements.txt pyinstaller==6.11.1 pytest
+      - name: Fetch FFmpeg + Real-ESRGAN
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File build\fetch_tools.ps1
+      - name: Build exe
+        run: |
+          python build\make_icon.py
+          python -m PyInstaller --noconfirm --clean UpscaleStudio.spec
+          xcopy /E /I /Y /Q tools dist\UpscaleStudio\tools
+          copy README.md dist\UpscaleStudio\README.md
+        shell: cmd
+      - name: Smoke test (frozen app finds its tools)
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          python -c "import os,sys; sys.path.insert(0,'.'); os.environ['UPSCALE_STUDIO_TOOLS']=r'dist\UpscaleStudio\tools'; from upscale_studio.paths import find_tools; t=find_tools(); print(t); assert t.ok"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UpscaleStudio-win64
+          path: dist/UpscaleStudio
