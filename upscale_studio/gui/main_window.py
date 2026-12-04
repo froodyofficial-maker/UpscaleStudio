@@ -44,7 +44,7 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(0)
         sl.addWidget(label("◆ " + APP_NAME, "Brand"))
-        sl.addWidget(label("Offline AI video & picture upscaler", "BrandSub"))
+        sl.addWidget(label("Offline AI upscaler for videos and pictures", "BrandSub", wrap=True))
         self.nav = QButtonGroup(self)
         self.btn_up = QPushButton("⬆   Upscale")
         self.btn_lib = QPushButton("▦   Library")

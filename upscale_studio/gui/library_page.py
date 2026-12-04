@@ -92,7 +92,8 @@ class CardDelegate(QStyledItemDelegate):
             f.setBold(True)
             f.setPointSizeF(8.5)
             p.setFont(f)
-            txt = resolution_label(e.width, e.height)
+            txt = (f"{e.width * e.height / 1e6:.1f} MP" if e.kind == "image"
+                   else resolution_label(e.width, e.height))
             self._badge(p, tr.x() + 8, tr.y() + 8, txt, QColor(style.ACCENT))
         if e.duration or e.kind == "image":
             f.setBold(False)
@@ -166,7 +167,7 @@ class LibraryPage(QWidget):
         head.addLayout(col)
         head.addStretch(1)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("🔍  Search videos")
+        self.search.setPlaceholderText("🔍  Search")
         self.search.setClearButtonEnabled(True)
         self.search.setFixedWidth(240)
         self.search.textChanged.connect(lambda _: self._populate())

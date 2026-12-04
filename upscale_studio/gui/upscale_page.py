@@ -649,6 +649,11 @@ class UpscalePage(QWidget):
         if self.busy:
             QMessageBox.information(self, "Busy", "Please wait for the current job to finish or cancel it.")
             return
+        # New source: clear the previous job's result from the progress panel.
+        self.stage.setText("Ready")
+        self.stats.setText("")
+        self.pct.setText("")
+        self.bar.setValue(0)
         images = [p for p in paths if is_image(p)]
         videos = [p for p in paths if not is_image(p)]
         if images and videos:
