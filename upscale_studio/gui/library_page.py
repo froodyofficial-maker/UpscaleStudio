@@ -10,7 +10,7 @@ from PySide6.QtCore import (QFile, QFileSystemWatcher, QObject, QRectF, QRunnabl
                             QTimer, QUrl, Signal)
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPixmap,
                            QStandardItem, QStandardItemModel)
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QInputDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QInputDialog, QStackedWidget,
                                QLineEdit, QListView, QMenu, QMessageBox, QPushButton, QSplitter,
                                QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 
@@ -20,7 +20,7 @@ from ..media import fmt_duration, fmt_size, resolution_label
 from ..paths import IS_WINDOWS
 from ..settings import Settings
 from . import style
-from .widgets import VideoPlayer, card, label
+from .widgets import ImageView, VideoPlayer, card, label
 
 ROLE_ENTRY = Qt.UserRole + 1
 ROLE_PIX = Qt.UserRole + 2
@@ -94,11 +94,11 @@ class CardDelegate(QStyledItemDelegate):
             p.setFont(f)
             txt = resolution_label(e.width, e.height)
             self._badge(p, tr.x() + 8, tr.y() + 8, txt, QColor(style.ACCENT))
-        if e.duration:
+        if e.duration or e.kind == "image":
             f.setBold(False)
             f.setPointSizeF(8.5)
             p.setFont(f)
-            txt = fmt_duration(e.duration)
+            txt = "Picture" if e.kind == "image" else fmt_duration(e.duration)
             w = p.fontMetrics().horizontalAdvance(txt) + 12
             self._badge(p, tr.right() - w - 8, tr.bottom() - 26, txt, QColor(0, 0, 0, 170))
 
@@ -170,6 +170,11 @@ class LibraryPage(QWidget):
         self.search.setClearButtonEnabled(True)
         self.search.setFixedWidth(240)
         self.search.textChanged.connect(lambda _: self._populate())
+        self.kind_filter = QComboBox()
+        for k, v in (("all", "Videos & pictures"), ("video", "Videos"), ("image", "Pictures")):
+            self.kind_filter.addItem(v, k)
+        self.kind_filter.setCurrentIndex(max(0, self.kind_filter.findData(self.settings.get("library_filter"))))
+        self.kind_filter.currentIndexChanged.connect(self._on_filter)
         self.sort = QComboBox()
         for k, v in (("newest", "Newest first"), ("oldest", "Oldest first"), ("name", "Name"),
                      ("size", "Largest first"), ("res", "Resolution")):
@@ -180,7 +185,7 @@ class LibraryPage(QWidget):
         btn_folder.clicked.connect(lambda: open_in_explorer(Path(self.settings.get("output_dir")), select=False))
         btn_refresh = QPushButton("Refresh")
         btn_refresh.clicked.connect(self.refresh)
-        for w in (self.search, self.sort, btn_folder, btn_refresh):
+        for w in (self.search, self.kind_filter, self.sort, btn_folder, btn_refresh):
             head.addWidget(w)
         root.addLayout(head)
 
@@ -209,7 +214,7 @@ class LibraryPage(QWidget):
         self.view.selectionModel().currentChanged.connect(lambda cur, _: self._select(cur))
         self.view.doubleClicked.connect(lambda idx: self._play(idx))
         gl.addWidget(self.view)
-        self.empty = label("No upscaled videos yet.\nFinished videos will appear here.", "Muted")
+        self.empty = label("Nothing here yet.\nFinished videos and pictures will appear here.", "Muted")
         self.empty.setAlignment(Qt.AlignCenter)
         gl.addWidget(self.empty)
         split.addWidget(grid_wrap)
@@ -221,7 +226,14 @@ class LibraryPage(QWidget):
         pl.setSpacing(8)
         self.player = VideoPlayer()
         self.player.setMinimumHeight(260)
-        pl.addWidget(self.player, 1)
+        self.image_view = ImageView("")
+        self.image_view.setToolTip("Double-click to open in your default picture viewer")
+        self.image_view.mouseDoubleClickEvent = lambda _e: self.current and QDesktopServices.openUrl(
+            QUrl.fromLocalFile(self.current.path))
+        self.preview_stack = QStackedWidget()
+        self.preview_stack.addWidget(self.player)
+        self.preview_stack.addWidget(self.image_view)
+        pl.addWidget(self.preview_stack, 1)
         self.d_name = label("Select a video", "H2", wrap=True)
         self.d_meta = label("", "Muted", wrap=True)
         self.d_meta.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -284,6 +296,10 @@ class LibraryPage(QWidget):
                 self.pixcache[e.thumb] = pix
         return self.pixcache.get(e.thumb)
 
+    def _on_filter(self):
+        self.settings.set("library_filter", self.kind_filter.currentData())
+        self._populate()
+
     def _on_sort(self):
         self.settings.set("library_sort", self.sort.currentData())
         self._populate()
@@ -291,7 +307,9 @@ class LibraryPage(QWidget):
     def _populate(self, select: str | None = None):
         select = select or (self.current.path if self.current else None)
         q = self.search.text().strip().lower()
-        items = [e for e in self.entries.values() if q in e.name.lower()]
+        kind = self.kind_filter.currentData()
+        items = [e for e in self.entries.values() if q in e.name.lower()
+                 and (kind == "all" or e.kind == kind)]
         key = self.sort.currentData()
         if key == "oldest":
             items.sort(key=lambda e: e.date)
@@ -327,10 +345,11 @@ class LibraryPage(QWidget):
         self._update_summary()
 
     def _update_summary(self):
-        n = len(self.entries)
+        nv = sum(1 for e in self.entries.values() if e.kind == "video")
+        ni = len(self.entries) - nv
         total = sum(e.size for e in self.entries.values())
-        self.summary.setText(f"{n} video{'s' if n != 1 else ''} · {fmt_size(total)} · "
-                             f"{self.settings.get('output_dir')}")
+        self.summary.setText(f"{nv} video{'s' if nv != 1 else ''} · {ni} picture{'s' if ni != 1 else ''} · "
+                             f"{fmt_size(total)} · {self.settings.get('output_dir')}")
 
     # ---- selection / detail ---------------------------------------------- #
     def _select(self, idx):
@@ -347,30 +366,46 @@ class LibraryPage(QWidget):
             b.setEnabled(e is not None)
         if e is None:
             self.player.release()
-            self.d_name.setText("Select a video")
-            self.d_meta.setText("Double-click a video to play it.")
+            self.image_view.clear_image()
+            self.d_name.setText("Select a video or picture")
+            self.d_meta.setText("Double-click a video to play it, or a picture to open it full size.")
             return
         self.d_name.setText(e.name)
         lines = []
-        if e.width:
-            lines.append(f"{e.width}×{e.height} ({resolution_label(e.width, e.height)}) · "
-                         f"{e.fps:.3g} fps · {e.vcodec.upper()}")
-        lines.append(f"{fmt_size(e.size)} · {fmt_duration(e.duration)} · "
-                     f"{datetime.fromtimestamp(e.date).strftime('%b %d, %Y %H:%M')}")
+        date = datetime.fromtimestamp(e.date).strftime('%b %d, %Y %H:%M')
+        if e.kind == "image":
+            if e.width:
+                lines.append(f"{e.width}×{e.height} ({e.width * e.height / 1e6:.1f} MP) · {e.fmt}")
+            lines.append(f"{fmt_size(e.size)} · {date}")
+        else:
+            if e.width:
+                lines.append(f"{e.width}×{e.height} ({resolution_label(e.width, e.height)}) · "
+                             f"{e.fps:.3g} fps · {e.vcodec.upper()}")
+            lines.append(f"{fmt_size(e.size)} · {fmt_duration(e.duration)} · {date}")
         if e.style or e.source:
             st = STYLES.get(e.style)
             lines.append(f"Made from {Path(e.source).name} · {e.target} · {st.title if st else e.style}")
         lines.append(e.path)
         self.d_meta.setText("\n".join(lines))
         if load_player:
-            self.player.load(e.path)
+            if e.kind == "image":
+                self.player.release()
+                self.preview_stack.setCurrentWidget(self.image_view)
+                self.image_view.set_image(e.path)
+            else:
+                self.image_view.clear_image()
+                self.preview_stack.setCurrentWidget(self.player)
+                self.player.load(e.path)
 
     def _play(self, idx):
         if idx.isValid():
             e = idx.data(ROLE_ENTRY)
             if not self.current or self.current.path != e.path:
                 self._set_detail(e)
-            self.player.player.play()
+            if e.kind == "image":
+                QDesktopServices.openUrl(QUrl.fromLocalFile(e.path))
+            else:
+                self.player.player.play()
 
     def _context_menu(self, pos):
         idx = self.view.indexAt(pos)
@@ -378,9 +413,10 @@ class LibraryPage(QWidget):
             return
         self.view.setCurrentIndex(idx)
         m = QMenu(self)
-        m.addAction("Play", lambda: self._play(idx))
+        is_img = idx.data(ROLE_ENTRY).kind == "image"
+        m.addAction("Open full size" if is_img else "Play", lambda: self._play(idx))
         m.addAction("Open file location", lambda: open_in_explorer(Path(self.current.path)))
-        m.addAction("Open with default player",
+        m.addAction("Open in default app",
                     lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.current.path)))
         m.addSeparator()
         m.addAction("Rename…", self.rename_current)
@@ -393,15 +429,17 @@ class LibraryPage(QWidget):
         if not e:
             return
         stem = Path(e.name).stem
-        text, ok = QInputDialog.getText(self, "Rename video", "New name:", QLineEdit.Normal, stem)
+        text, ok = QInputDialog.getText(self, "Rename", "New name:", QLineEdit.Normal, stem)
         if not ok or not text.strip() or text.strip() == stem:
             return
         self.player.release()
+        self.image_view.clear_image()
         try:
             new = self.lib.rename(e, text)
         except (ValueError, FileExistsError, OSError) as err:
             QMessageBox.warning(self, "Rename", str(err))
-            self.player.load(e.path)
+            self.current = None
+            self._set_detail(e)
             return
         self.current = None
         self.refresh(select=str(new))
@@ -412,7 +450,7 @@ class LibraryPage(QWidget):
             return
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
-        box.setWindowTitle("Delete video")
+        box.setWindowTitle("Delete")
         box.setText(f'Delete "{e.name}"?')
         box.setInformativeText(f"{fmt_size(e.size)}. It will be moved to the Recycle Bin.")
         btn_del = box.addButton("Delete", QMessageBox.DestructiveRole)
@@ -421,6 +459,7 @@ class LibraryPage(QWidget):
         if box.clickedButton() is not btn_del:
             return
         self.player.release()
+        self.image_view.clear_image()
         ok = QFile.moveToTrash(e.path)
         if not ok:
             if QMessageBox.question(self, "Delete", "Couldn't move it to the Recycle Bin. "
@@ -441,6 +480,7 @@ class LibraryPage(QWidget):
 
     def shutdown(self):
         self.player.release()
+        self.image_view.clear_image()
         self.pool.clear()
         self.pool.waitForDone(3000)
 

@@ -9,7 +9,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .media import VIDEO_EXTENSIONS, MediaError, grab_frame, probe, thumbnail_time
+from .media import (IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, MediaError, grab_frame, is_image, probe,
+                    thumbnail_time)
 from .paths import Tools, app_data_dir
 
 
@@ -31,6 +32,8 @@ class Entry:
     target: str = ""
     created: float = 0.0
     probed: bool = False
+    kind: str = "video"      # "video" | "image"
+    fmt: str = ""
 
     @property
     def date(self) -> float:
@@ -86,7 +89,8 @@ class Library:
         found: dict[str, Path] = {}
         if folder.is_dir():
             for p in folder.iterdir():
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS and not p.name.startswith("."):
+                if p.is_file() and p.suffix.lower() in (VIDEO_EXTENSIONS | IMAGE_EXTENSIONS) \
+                        and not p.name.startswith("."):
                     found[self._key(p)] = p
         with self._lock:
             for key, rec in list(self._index.items()):
@@ -103,12 +107,14 @@ class Library:
                 rec = self._index.get(key, {})
                 e = Entry(path=str(p), name=p.name, size=st.st_size, mtime=st.st_mtime,
                           source=rec.get("source", ""), style=rec.get("style", ""),
-                          target=rec.get("target", ""), created=rec.get("created", 0.0))
+                          target=rec.get("target", ""), created=rec.get("created", 0.0),
+                          kind="image" if is_image(p) else "video")
                 meta = rec.get("meta")
                 if meta and meta.get("size") == st.st_size and abs(meta.get("mtime", 0) - st.st_mtime) < 1:
                     e.width, e.height = meta.get("width", 0), meta.get("height", 0)
                     e.duration, e.fps = meta.get("duration", 0.0), meta.get("fps", 0.0)
                     e.vcodec = meta.get("vcodec", "")
+                    e.fmt = meta.get("fmt", "")
                     thumb = meta.get("thumb", "")
                     if thumb and Path(thumb).is_file():
                         e.thumb = thumb
@@ -117,26 +123,57 @@ class Library:
         return entries
 
     def enrich(self, e: Entry) -> Entry:
-        """Probe the file and build its thumbnail (slow; call off the UI thread)."""
+        """Read size/duration and build the thumbnail (slow; call off the UI thread)."""
         p = Path(e.path)
-        try:
-            info = probe(self.tools.ffprobe, p)
-            e.width, e.height, e.duration = info.width, info.height, info.duration
-            e.fps, e.vcodec = info.fps_float, info.vcodec
-        except MediaError:
-            pass
         digest = hashlib.sha1(f"{self._key(p)}|{e.size}|{e.mtime}".encode()).hexdigest()[:20]
         thumb = self.thumb_dir / f"{digest}.jpg"
-        if not thumb.is_file():
-            grab_frame(self.tools.ffmpeg, p, thumbnail_time(e.duration), thumb, max_width=480)
+        if e.kind == "image":
+            self._enrich_image(e, p, thumb)
+        else:
+            try:
+                info = probe(self.tools.ffprobe, p)
+                e.width, e.height, e.duration = info.width, info.height, info.duration
+                e.fps, e.vcodec = info.fps_float, info.vcodec
+            except MediaError:
+                pass
+            if not thumb.is_file():
+                grab_frame(self.tools.ffmpeg, p, thumbnail_time(e.duration), thumb, max_width=480)
         e.thumb = str(thumb) if thumb.is_file() else ""
         e.probed = True
         with self._lock:
             rec = self._index.setdefault(self._key(p), {"path": str(p)})
             rec["meta"] = {"size": e.size, "mtime": e.mtime, "width": e.width, "height": e.height,
-                           "duration": e.duration, "fps": e.fps, "vcodec": e.vcodec, "thumb": e.thumb}
+                           "duration": e.duration, "fps": e.fps, "vcodec": e.vcodec,
+                           "fmt": e.fmt, "thumb": e.thumb}
             self._save()
         return e
+
+    @staticmethod
+    def _enrich_image(e: Entry, p: Path, thumb: Path) -> None:
+        from PIL import Image, ImageOps
+        Image.MAX_IMAGE_PIXELS = None
+        try:
+            with Image.open(p) as im:
+                e.fmt = im.format or p.suffix.lstrip(".").upper()
+                im.draft("RGB", (960, 960))          # fast JPEG decode at reduced size
+                im = ImageOps.exif_transpose(im)
+                e.width, e.height = im.size
+                if not thumb.is_file():
+                    im.thumbnail((480, 480), Image.LANCZOS)
+                    if im.mode in ("RGBA", "LA", "P"):
+                        im = im.convert("RGBA")
+                        bg = Image.new("RGB", im.size, (40, 42, 50))
+                        bg.paste(im, mask=im.getchannel("A"))
+                        im = bg
+                    im.convert("RGB").save(thumb, "JPEG", quality=85)
+            # draft() may have reduced the size: read the real one.
+            with Image.open(p) as im:
+                w, h = im.size
+                if (im.getexif() or {}).get(0x0112, 1) in (5, 6, 7, 8):
+                    w, h = h, w
+                e.width, e.height = w, h
+        except Exception:  # noqa: BLE001 - unreadable picture: list it without details
+            pass
 
     def rename(self, e: Entry, new_name: str) -> Path:
         new_name = new_name.strip()

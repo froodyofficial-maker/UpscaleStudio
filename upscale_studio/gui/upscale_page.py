@@ -1,4 +1,4 @@
-"""The 'Upscale' page: pick a video, choose settings, preview, run."""
+"""The 'Upscale' page: pick a video or pictures, choose settings, preview, run."""
 from __future__ import annotations
 
 import shutil
@@ -7,14 +7,18 @@ from pathlib import Path
 
 from PySide6.QtCore import QThread, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QMessageBox,
+                               QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                               QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
                                QScrollArea, QSlider, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from ..engine import (CODEC_LABELS, QUALITY_LABELS, STYLES, TARGETS, Callbacks, Cancelled,
-                      JobConfig, JobResult, UpscaleJob, default_output_name, list_gpus, make_plan)
-from ..media import (VIDEO_EXTENSIONS, MediaError, VideoInfo, fmt_duration, fmt_size, grab_frame,
-                     probe, thumbnail_time)
+                      JobConfig, JobResult, UpscaleJob, default_output_name, list_gpus, make_plan,
+                      make_plan_dims)
+from ..image_engine import (IMAGE_FORMATS, IMAGE_TARGETS, ImageBatchResult, ImageJob,
+                            ImageJobConfig, describe_image)
+from ..media import (IMAGE_EXTENSIONS, VIDEO_EXTENSIONS, MediaError, VideoInfo, fmt_duration,
+                     fmt_size, grab_frame, is_image, probe, thumbnail_time)
 from ..paths import Tools, app_data_dir
 from ..settings import Settings
 from .widgets import CompareView, ImageView, VideoPlayer, card, label
@@ -31,12 +35,13 @@ class JobThread(QThread):
     failed = Signal(str)
     was_cancelled = Signal()
 
-    def __init__(self, cfg: JobConfig, tools: Tools, preview: bool):
+    def __init__(self, cfg: JobConfig | ImageJobConfig, tools: Tools, preview: bool):
         super().__init__()
         self.cfg = cfg
         self.preview = preview
-        self.job = UpscaleJob(cfg, tools, Callbacks(progress=self.progress.emit,
-                                                    log=self.log.emit, frame=self.frame.emit))
+        self.is_image = isinstance(cfg, ImageJobConfig)
+        cbs = Callbacks(progress=self.progress.emit, log=self.log.emit, frame=self.frame.emit)
+        self.job = ImageJob(cfg, tools, cbs) if self.is_image else UpscaleJob(cfg, tools, cbs)
 
     def cancel(self):
         self.job.cancel()
@@ -79,6 +84,85 @@ class ProbeThread(QThread):
         ok = grab_frame(self.tools.ffmpeg, self.path, thumbnail_time(info.duration), self.thumb,
                         max_width=960)
         self.done.emit(info, str(self.thumb) if ok else "", "")
+
+
+class ImageProbeThread(QThread):
+    done = Signal(list, list)  # [(path, w, h, fmt, alpha, size)], [(path, error)]
+
+    def __init__(self, paths: list[Path]):
+        super().__init__()
+        self.paths = paths
+
+    def run(self):
+        ok, bad = [], []
+        for p in self.paths:
+            try:
+                w, h, fmt, alpha = describe_image(p)
+                ok.append((p, w, h, fmt, alpha, p.stat().st_size))
+            except Exception as e:  # noqa: BLE001
+                bad.append((p, str(e) or "unreadable"))
+        self.done.emit(ok, bad)
+
+
+class ImageResultDialog(QDialog):
+    """Before/after for finished pictures."""
+    SHOW_LIBRARY, OPEN_FOLDER = 10, 11
+
+    def __init__(self, parent, res: ImageBatchResult):
+        super().__init__(parent)
+        self.res = res
+        self.setWindowTitle("Pictures upscaled")
+        self.resize(1100, 740)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16)
+        n = len(res.items)
+        head = label(f"{n} picture{'s' if n != 1 else ''} upscaled in {fmt_duration(res.seconds)}", "H2")
+        lay.addWidget(head)
+        if res.failures:
+            fail = label("Skipped: " + "; ".join(f"{p.name} ({m.splitlines()[0][:80]})"
+                                                 for p, m in res.failures), "Warn", wrap=True)
+            lay.addWidget(fail)
+        row = QHBoxLayout()
+        self.pick = QComboBox()
+        for it in res.items:
+            self.pick.addItem(f"{it.output.name}   ({it.plan.src_w}×{it.plan.src_h} → "
+                              f"{it.plan.out_w}×{it.plan.out_h})")
+        self.pick.setVisible(n > 1)
+        self.pick.currentIndexChanged.connect(self._show)
+        row.addWidget(self.pick, 1)
+        self.info = label("", "Muted")
+        row.addWidget(self.info)
+        lay.addLayout(row)
+        self.compare = CompareView()
+        lay.addWidget(self.compare, 1)
+        lay.addWidget(label("Drag the divider to compare · scroll to zoom in on detail · "
+                            "right-drag to pan", "Small"))
+        btns = QHBoxLayout()
+        b_dir = QPushButton("Open file location")
+        b_dir.clicked.connect(lambda: self.done(self.OPEN_FOLDER))
+        b_lib = QPushButton("Show in Library")
+        b_lib.setObjectName("Primary")
+        b_lib.clicked.connect(lambda: self.done(self.SHOW_LIBRARY))
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        btns.addStretch(1)
+        for b in (b_dir, close, b_lib):
+            btns.addWidget(b)
+        lay.addLayout(btns)
+        self._show(0)
+
+    @property
+    def current(self):
+        return self.res.items[max(0, self.pick.currentIndex())]
+
+    def _show(self, i):
+        it = self.res.items[max(0, i)]
+        self.compare.set_images(str(it.source), str(it.output))
+        try:
+            size = fmt_size(it.output.stat().st_size)
+        except OSError:
+            size = ""
+        self.info.setText(f"{it.plan.out_w}×{it.plan.out_h} · {size}")
 
 
 class FrameGrabThread(QThread):
@@ -162,6 +246,8 @@ class UpscalePage(QWidget):
         self.settings = settings
         self.info: VideoInfo | None = None
         self.source: Path | None = None
+        self.mode = "video"
+        self.images: list = []
         self.thread: JobThread | None = None
         self.last_cfg: JobConfig | None = None
         self._probe: ProbeThread | None = None
@@ -187,7 +273,8 @@ class UpscalePage(QWidget):
         left = QVBoxLayout(left_w)
         left.setContentsMargins(0, 0, 8, 0)
         left.setSpacing(10)
-        left.addWidget(label("Upscale a video", "H1"))
+        self.title = label("Upscale a video or pictures", "H1")
+        left.addWidget(self.title)
         left.addWidget(label("Everything runs locally on your GPU. Your original file is never modified.",
                              "Muted", wrap=True))
 
@@ -201,8 +288,9 @@ class UpscalePage(QWidget):
         self.src_thumb.setFixedSize(176, 99)
         sc.addWidget(self.src_thumb)
         info_col = QVBoxLayout()
-        self.src_name = label("Drop a video here, or click Browse", "H2", wrap=True)
-        self.src_meta = label("MP4, MKV, MOV, AVI, WEBM and more", "Muted", wrap=True)
+        self.src_name = label("Drop a video or pictures here, or click Browse", "H2", wrap=True)
+        self.src_meta = label("Videos: MP4, MKV, MOV, AVI, WEBM…\nPictures: JPG, PNG, WebP, BMP, TIFF "
+                              "(select several at once)", "Muted", wrap=True)
         self.src_warn = label("", "Warn", wrap=True)
         self.src_warn.hide()
         info_col.addWidget(self.src_name)
@@ -219,8 +307,11 @@ class UpscalePage(QWidget):
         left.addWidget(self.src_card)
 
         # Target resolution
-        left.addWidget(label("Target resolution", "H2"))
-        seg = QHBoxLayout()
+        self.target_label = label("Target resolution", "H2")
+        left.addWidget(self.target_label)
+        self.video_targets = QWidget()
+        seg = QHBoxLayout(self.video_targets)
+        seg.setContentsMargins(0, 0, 0, 0)
         self.target_group = QButtonGroup(self)
         for name in TARGETS:
             b = QPushButton(name)
@@ -230,7 +321,24 @@ class UpscalePage(QWidget):
             self.target_group.addButton(b)
             seg.addWidget(b)
         self.target_group.buttonClicked.connect(lambda _: self._on_settings_changed())
-        left.addLayout(seg)
+        left.addWidget(self.video_targets)
+        self.image_targets = QWidget()
+        iseg = QHBoxLayout(self.image_targets)
+        iseg.setContentsMargins(0, 0, 0, 0)
+        iseg.setSpacing(6)
+        self.img_target_group = QButtonGroup(self)
+        for key, txt in IMAGE_TARGETS.items():
+            b = QPushButton(txt)
+            b.setObjectName("Seg")
+            b.setCheckable(True)
+            b.setProperty("key", key)
+            b.setToolTip(f"Make pictures {txt} larger" if key.endswith("x") else
+                         f"Short side becomes {TARGETS[key]} px (aspect ratio kept)")
+            self.img_target_group.addButton(b)
+            iseg.addWidget(b)
+        self.img_target_group.buttonClicked.connect(lambda _: self._on_settings_changed())
+        self.image_targets.hide()
+        left.addWidget(self.image_targets)
 
         # Style
         left.addWidget(label("Upscaling style", "H2"))
@@ -266,13 +374,19 @@ class UpscalePage(QWidget):
         self.quality = QComboBox()
         for k, v in QUALITY_LABELS.items():
             self.quality.addItem(v, k)
+        self.img_fmt = QComboBox()
+        for k, (v, _) in IMAGE_FORMATS.items():
+            self.img_fmt.addItem(v, k)
+        self.img_fmt.hide()
         self.out_dir = QPushButton()
         self.out_dir.setStyleSheet("text-align: left;")
-        self.out_dir.setToolTip("Where finished videos are saved (this folder is your Library)")
+        self.out_dir.setToolTip("Where finished videos and pictures are saved (this folder is your Library)")
         self.out_dir.clicked.connect(self.pick_output_dir)
         grid.addWidget(label("Format", "Muted"), 0, 0)
         grid.addWidget(self.codec, 0, 1)
-        grid.addWidget(label("Quality", "Muted"), 1, 0)
+        grid.addWidget(self.img_fmt, 0, 1)
+        self.quality_label = label("Quality", "Muted")
+        grid.addWidget(self.quality_label, 1, 0)
         grid.addWidget(self.quality, 1, 1)
         grid.addWidget(label("Save to", "Muted"), 2, 0)
         grid.addWidget(self.out_dir, 2, 1)
@@ -280,6 +394,7 @@ class UpscalePage(QWidget):
         left.addLayout(grid)
         self.codec.currentIndexChanged.connect(lambda _: self._on_settings_changed())
         self.quality.currentIndexChanged.connect(lambda _: self._on_settings_changed())
+        self.img_fmt.currentIndexChanged.connect(lambda _: self._on_settings_changed())
 
         # Advanced
         self.adv_toggle = QToolButton()
@@ -332,13 +447,14 @@ class UpscalePage(QWidget):
         self.plan_label = label("", "Small")
         top.addWidget(self.plan_label)
         vc.addLayout(top)
-        self.view = ImageView("Load a video to get started")
+        self.view = ImageView("Load a video or pictures to get started")
         self.view.setMinimumHeight(300)
         vc.addWidget(self.view, 1)
         right.addWidget(view_card, 1)
 
         # Test preview row
         prev_card = card()
+        self.prev_card = prev_card
         pc = QVBoxLayout(prev_card)
         pc.setContentsMargins(14, 12, 14, 12)
         pc.addWidget(label("Quick test preview", "H2"))
@@ -411,6 +527,11 @@ class UpscalePage(QWidget):
             b.setChecked(b.property("key") == s.get("target"))
         if not self.target_group.checkedButton():
             self.target_group.buttons()[-1].setChecked(True)
+        for b in self.img_target_group.buttons():
+            b.setChecked(b.property("key") == s.get("image_target"))
+        if not self.img_target_group.checkedButton():
+            self.img_target_group.buttons()[2].setChecked(True)
+        self.img_fmt.setCurrentIndex(max(0, self.img_fmt.findData(s.get("image_format"))))
         for b in self.style_group.buttons():
             b.setChecked(b.property("key") == s.get("style"))
         if not self.style_group.checkedButton():
@@ -429,6 +550,11 @@ class UpscalePage(QWidget):
         return b.property("key") if b else "4K"
 
     @property
+    def image_target(self) -> str:
+        b = self.img_target_group.checkedButton()
+        return b.property("key") if b else "4x"
+
+    @property
     def style_key(self) -> str:
         b = self.style_group.checkedButton()
         return b.property("key") if b else "live"
@@ -444,6 +570,7 @@ class UpscalePage(QWidget):
             "codec": self.codec.currentData(), "quality": self.quality.currentData(),
             "tile": self.tile.currentData(), "tta": self.tta.isChecked(),
             "preview_seconds": self.prev_len.currentData(),
+            "image_target": self.image_target, "image_format": self.img_fmt.currentData(),
         })
         if self.gpu.currentData() is not None and self.gpu.isEnabled():
             s.data["gpu_id"] = self.gpu.currentData()
@@ -462,7 +589,7 @@ class UpscalePage(QWidget):
         self.out_dir.setText("📁  " + (p if len(p) < 46 else "…" + p[-44:]))
 
     def pick_output_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Choose where to save upscaled videos",
+        d = QFileDialog.getExistingDirectory(self, "Choose where to save upscaled videos and pictures",
                                              str(self.output_dir))
         if d:
             self.settings.set("output_dir", d)
@@ -507,16 +634,39 @@ class UpscalePage(QWidget):
 
     # ---- source ---------------------------------------------------------- #
     def browse(self):
-        exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
-        f, _ = QFileDialog.getOpenFileName(self, "Choose a video", str(Path.home() / "Videos"),
-                                           f"Videos ({exts});;All files (*.*)")
-        if f:
-            self.load_source(Path(f))
+        v = " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS))
+        i = " ".join(f"*{e}" for e in sorted(IMAGE_EXTENSIONS))
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Choose a video, or one or more pictures", str(Path.home()),
+            f"Videos and pictures ({v} {i});;Videos ({v});;Pictures ({i});;All files (*.*)")
+        if files:
+            self.load_sources([Path(f) for f in files])
 
     def load_source(self, path: Path):
+        self.load_sources([path])
+
+    def load_sources(self, paths: list[Path]):
         if self.busy:
             QMessageBox.information(self, "Busy", "Please wait for the current job to finish or cancel it.")
             return
+        images = [p for p in paths if is_image(p)]
+        videos = [p for p in paths if not is_image(p)]
+        if images and videos:
+            QMessageBox.information(self, "Videos and pictures",
+                                    "Please choose either one video, or one or more pictures, not both.")
+            return
+        if images:
+            self.src_name.setText(images[0].name if len(images) == 1 else f"{len(images)} pictures")
+            self.src_meta.setText("Reading pictures…")
+            self.src_warn.hide()
+            self._img_probe = ImageProbeThread(images)
+            self._img_probe.done.connect(self._on_images_probed)
+            self._img_probe.start()
+            return
+        if len(videos) > 1:
+            QMessageBox.information(self, "One video at a time",
+                                    f"Videos are upscaled one at a time. Loading {videos[0].name}.")
+        path = videos[0]
         if not self.tools.ffprobe:
             QMessageBox.warning(self, "Missing FFmpeg", "FFmpeg was not found next to the app.")
             return
@@ -527,6 +677,68 @@ class UpscalePage(QWidget):
         self._probe = ProbeThread(self.tools, path, thumb)
         self._probe.done.connect(lambda info, th, err, p=path: self._on_probed(p, info, th, err))
         self._probe.start()
+
+    def _set_mode(self, mode: str):
+        self.mode = mode
+        img = mode == "image"
+        self.video_targets.setVisible(not img)
+        self.image_targets.setVisible(img)
+        self.target_label.setText("Target size" if img else "Target resolution")
+        self.codec.setVisible(not img)
+        self.img_fmt.setVisible(img)
+        self.quality.setVisible(not img)
+        self.quality_label.setVisible(not img)
+        self.prev_card.setVisible(not img)
+        self._update_start_text()
+
+    def _update_start_text(self):
+        if self.mode == "image":
+            n = len(self.images)
+            self.btn_start.setText("Upscale picture" if n == 1 else f"Upscale {n} pictures")
+        else:
+            self.btn_start.setText("Upscale full video")
+
+    def _set_warn(self, text: str, obj: str = "Warn"):
+        self.src_warn.setObjectName(obj)
+        self.src_warn.style().unpolish(self.src_warn)
+        self.src_warn.style().polish(self.src_warn)
+        self.src_warn.setText(text)
+        self.src_warn.setVisible(bool(text))
+
+    def _on_images_probed(self, ok: list, bad: list):
+        if not ok:
+            self.images = []
+            self.src_meta.setText("")
+            self._set_warn("Couldn't read: " + ", ".join(p.name for p, _ in bad), "Error")
+            self.src_thumb.clear_image()
+            self.view.clear_image()
+            self._refresh_state()
+            return
+        self.source = self.info = None
+        self.images = ok
+        self._set_mode("image")
+        first = ok[0]
+        if len(ok) == 1:
+            p, w, h, fmt, alpha, size = first
+            self.src_name.setText(p.name)
+            self.src_meta.setText(f"{w}×{h} ({w * h / 1e6:.1f} MP) · {fmt} · {fmt_size(size)}"
+                                  + (" · transparent" if alpha else ""))
+        else:
+            total = sum(x[5] for x in ok)
+            smallest = min(ok, key=lambda x: x[1] * x[2])
+            largest = max(ok, key=lambda x: x[1] * x[2])
+            self.src_name.setText(f"{len(ok)} pictures")
+            self.src_meta.setText(f"{fmt_size(total)} total · from {smallest[1]}×{smallest[2]} "
+                                  f"to {largest[1]}×{largest[2]}")
+        warns = []
+        if bad:
+            warns.append("Skipped (unreadable): " + ", ".join(p.name for p, _ in bad))
+        self._image_warns = warns
+        self.src_thumb.set_image(first[0])
+        self.view.set_image(first[0])
+        self.view_title.setText("Source" if len(ok) == 1 else f"Source (1 of {len(ok)})")
+        self._update_plan()
+        self._refresh_state()
 
     def _on_probed(self, path: Path, info: VideoInfo | None, thumb: str, err: str):
         if info is None:
@@ -542,6 +754,8 @@ class UpscalePage(QWidget):
             self._refresh_state()
             return
         self.source, self.info = path, info
+        self.images = []
+        self._set_mode("video")
         audio = ", ".join(a.upper() for a in info.audio_codecs) if info.has_audio else "none"
         self.src_meta.setText(
             f"{info.width}×{info.height} ({info.resolution_label}) · {info.fps_float:.3g} fps · "
@@ -574,6 +788,9 @@ class UpscalePage(QWidget):
         self.prev_time.setText(fmt_duration(v))
 
     def _update_plan(self):
+        if self.mode == "image":
+            self._update_image_plan()
+            return
         if not self.info:
             self.plan_label.setText("")
             return
@@ -587,21 +804,48 @@ class UpscalePage(QWidget):
         else:
             self.plan_label.setToolTip("")
 
+    def _update_image_plan(self):
+        if not self.images:
+            self.plan_label.setText("")
+            return
+        style = STYLES[self.style_key]
+        _, w, h, *_ = self.images[0]
+        plan = make_plan_dims(w, h, self.image_target, style, even=False)
+        more = f"   (first of {len(self.images)})" if len(self.images) > 1 else ""
+        self.plan_label.setText(f"{w}×{h}  →  AI ×{plan.model_scale}  →  {plan.out_w}×{plan.out_h}{more}")
+        warns = list(getattr(self, "_image_warns", []))
+        if not self.image_target.endswith("x"):
+            shrink = [x for x in self.images
+                      if make_plan_dims(x[1], x[2], self.image_target, style, even=False).out_w < x[1]]
+            if shrink:
+                warns.append(f"{len(shrink)} picture{'s are' if len(shrink) > 1 else ' is'} already larger "
+                             f"than {self.image_target} and will come out smaller. Use 2×/3×/4× to enlarge.")
+        too_big = [x for x in self.images
+                   if make_plan_dims(x[1], x[2], self.image_target, style, even=False).out_w *
+                   make_plan_dims(x[1], x[2], self.image_target, style, even=False).out_h > 400e6]
+        if too_big:
+            warns.append(f"{len(too_big)} picture(s) would exceed 400 megapixels and will be skipped. "
+                         "Choose a smaller size.")
+        self._set_warn("\n".join(warns))
+
     # ---- running ---------------------------------------------------------- #
     @property
     def busy(self) -> bool:
         return self.thread is not None and self.thread.isRunning()
 
     def _refresh_state(self):
-        ready = self.info is not None and self.tools.ok and not self.busy
+        has_src = (self.info is not None) if self.mode == "video" else bool(self.images)
+        ready = has_src and self.tools.ok and not self.busy
         self.btn_start.setEnabled(ready)
-        self.btn_preview.setEnabled(ready)
+        self.btn_preview.setEnabled(ready and self.mode == "video")
         self.btn_cancel.setVisible(self.busy)
-        for w in (self.src_card, self.codec, self.quality, self.adv, self.out_dir, self.prev_pos,
-                  self.prev_len):
+        for w in (self.src_card, self.codec, self.quality, self.img_fmt, self.adv, self.out_dir,
+                  self.prev_pos, self.prev_len):
             w.setEnabled(not self.busy)
-        for b in self.target_group.buttons() + self.style_group.buttons():
+        for b in (self.target_group.buttons() + self.img_target_group.buttons() +
+                  self.style_group.buttons()):
             b.setEnabled(not self.busy)
+        self._update_start_text()
 
     def _config(self, preview: bool) -> JobConfig:
         assert self.source is not None
@@ -622,6 +866,9 @@ class UpscalePage(QWidget):
         self._start(preview=True)
 
     def start_full(self):
+        if self.mode == "image":
+            self._start(preview=False)
+            return
         if self.info and shutil.disk_usage(self._existing_parent(self.output_dir)).free < 2 * 1024 ** 3:
             if QMessageBox.question(self, "Low disk space",
                                     "Less than 2 GB is free where the video will be saved. Continue anyway?") \
@@ -636,7 +883,7 @@ class UpscalePage(QWidget):
         return p
 
     def _start(self, preview: bool):
-        if self.busy or not self.info:
+        if self.busy or (self.mode == "video" and not self.info) or (self.mode == "image" and not self.images):
             return
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -649,7 +896,15 @@ class UpscalePage(QWidget):
                     f.unlink()
                 except OSError:
                     pass
-        cfg = self._config(preview)
+        if self.mode == "image":
+            cfg = ImageJobConfig(
+                sources=[x[0] for x in self.images], output_dir=self.output_dir,
+                target=self.image_target, style=self.style_key, fmt=self.img_fmt.currentData(),
+                gpu_id=int(self.gpu.currentData() or 0), tta=self.tta.isChecked(),
+                tile=int(self.tile.currentData() or 0), work_dir=Path(self.settings.get("work_dir")))
+            preview = False
+        else:
+            cfg = self._config(preview)
         self.last_cfg = cfg
         self.thread = JobThread(cfg, self.tools, preview)
         self.thread.progress.connect(self._on_progress)
@@ -682,7 +937,7 @@ class UpscalePage(QWidget):
             frac = p.fraction
             self.bar.setValue(int(frac * 1000))
             self.pct.setText(f"{frac * 100:.0f}%")
-            parts = [f"Frame {p.done:,} / {p.total:,}"]
+            parts = [p.message] if p.kind == "image" else [f"Frame {p.done:,} / {p.total:,}"]
             if p.fps:
                 parts.append(f"{p.fps:.2f} fps")
             parts.append(f"Elapsed {fmt_duration(p.elapsed)}")
@@ -695,11 +950,20 @@ class UpscalePage(QWidget):
 
     def _on_frame(self, path: str):
         self.view.set_image(path)
-        self.view_title.setText("Live: latest upscaled frame")
+        self.view_title.setText("Latest result" if self.thread and self.thread.is_image
+                                else "Live: latest upscaled frame")
 
-    def _on_done(self, res: JobResult):
+    def _on_done(self, res):
         self.bar.setValue(1000)
         self.pct.setText("100%")
+        if isinstance(res, ImageBatchResult):
+            n = len(res.items)
+            self.stage.setText("Finished ✔")
+            extra = f" · {len(res.failures)} skipped" if res.failures else ""
+            self.stats.setText(f"Saved {n} picture{'s' if n != 1 else ''}{extra} · "
+                               f"took {fmt_duration(res.seconds)}")
+            self.job_finished.emit(res)
+            return
         audio = {"copy": "original audio kept", "aac": "audio converted to AAC",
                  "none": "no audio"}[res.audio_mode]
         if self.thread.preview:

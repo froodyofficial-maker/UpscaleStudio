@@ -1,6 +1,6 @@
 # Upscale Studio
 
-A **100% offline** Windows app that upscales videos to **1080p, 1440p or 4K** with AI on your own GPU.
+A **100% offline** Windows app that upscales **videos** (to 1080p, 1440p or 4K) and **pictures** (2×, 3×, 4× or to a set resolution) with AI on your own GPU.
 It uses no accounts, no cloud and no paid APIs.
 
 * **AI engine:** [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (ncnn + Vulkan). Runs on **NVIDIA, AMD and Intel** GPUs. No CUDA install needed.
@@ -56,10 +56,27 @@ You can make a desktop shortcut to it.
   * **Tile size**: lower it if you see "out of memory" on GPUs with 4 GB or less.
   * **TTA**: slightly cleaner results, about 8× slower.
 
+### Pictures
+1. **Load pictures.** Drag one or many pictures onto the window, or use **Browse…** (you can select several).
+   * Supported formats: JPG, PNG, WebP, BMP and TIFF.
+   * The page switches to picture mode by itself.
+2. **Pick a size:** **2×, 3× or 4×**, or **1080p / 1440p / 4K**. The resolution options set the short side and keep the aspect ratio.
+3. **Pick a style:** **Live-action / Photo** for photos, **Animation / 3D** for art, screenshots and renders.
+4. **Pick a format:** **PNG** (lossless), **JPEG** or **WebP** (both at quality 95).
+5. Click **Upscale picture(s)**. A before/after view opens when it's done.
+
+How pictures are handled:
+* **Phone photos come out upright.** The app applies the EXIF rotation.
+* **Photo info is kept:** EXIF data (camera, date…) and the colour profile are copied to the new file.
+* **Transparency is kept** in PNG and WebP. JPEG has no transparency, so transparent areas become white.
+* **Batches keep going:** a picture that can't be read is skipped and the rest still finish.
+
 ### Library
-* **Grid of finished videos:** each card shows a thumbnail, resolution badge, duration, file size and date.
+* **Grid of finished videos and pictures:** each card shows a thumbnail, resolution badge, duration (or "Picture"), file size and date.
+* **Filter:** show videos, pictures, or both.
 * **Search and sort:** by newest, oldest, name, size or resolution.
 * **Built-in player:** play/pause, seek, volume and fullscreen (double-click the video; Esc exits).
+* **Pictures** show in the side panel. Double-click one to open it full size in your default viewer.
 * **Actions:** Open file location, Rename and Delete (Delete moves the file to the Recycle Bin). They're also in the right-click menu.
 * **Auto-updates:** the grid updates automatically when files change in the folder.
 
@@ -102,12 +119,13 @@ py -3 -m venv .venv && .venv\Scripts\pip install -r requirements.txt
 powershell -ExecutionPolicy Bypass -File build\fetch_tools.ps1
 .venv\Scripts\python main.py
 ```
-Pipeline tests (Linux/macOS with FFmpeg installed; they use a stand-in upscaler, so no GPU is needed): `python tests/test_engine.py`
+Pipeline tests (Linux/macOS with FFmpeg installed; they use a stand-in upscaler, so no GPU is needed): `python tests/test_engine.py` and `python tests/test_images.py`
 
 ## Project layout
 ```
 main.py                     entry point
-upscale_studio/engine.py    pipeline: decode -> Real-ESRGAN batches -> encode -> mux original audio
+upscale_studio/engine.py    video pipeline: decode -> Real-ESRGAN batches -> encode -> mux original audio
+upscale_studio/image_engine.py  picture pipeline: EXIF/alpha-aware load -> Real-ESRGAN -> PNG/JPEG/WebP
 upscale_studio/media.py     ffprobe/ffmpeg helpers
 upscale_studio/library.py   library index, thumbnails, rename/delete
 upscale_studio/gui/         main window, Upscale page, Library page, player, before/after view

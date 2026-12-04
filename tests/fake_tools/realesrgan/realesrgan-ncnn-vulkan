@@ -16,9 +16,13 @@ files = sorted(src.iterdir()) if src.is_dir() else [src]
 if src.is_dir():
     dst.mkdir(parents=True, exist_ok=True)
 for f in files:
-    im = Image.open(f).convert("RGB")
+    im = Image.open(f)
+    im = im.convert("RGBA" if "A" in im.mode else "RGB")
     out = im.resize((im.width * s, im.height * s), Image.LANCZOS)
     target = dst / (f.stem + "." + (a.f or "png")) if src.is_dir() else dst
+    if not src.is_dir():
+        for pct in ("0.00%", "25.00%", "50.00%", "75.00%"):
+            print(pct, file=sys.stderr, flush=True)
     out.save(target)
     print("100.00%", file=sys.stderr)
     time.sleep(delay)

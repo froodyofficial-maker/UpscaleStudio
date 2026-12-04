@@ -44,13 +44,13 @@ class Style:
 
 STYLES: dict[str, Style] = {
     "live": Style(
-        "live", "Live-action",
-        "Real-ESRGAN x4plus. Best for camera footage, film, people and nature. "
+        "live", "Live-action / Photo",
+        "Real-ESRGAN x4plus. Best for camera footage, photos, film, people and nature. "
         "Restores texture and removes compression noise. Slowest.",
         "realesrgan-x4plus", (4,)),
     "anime": Style(
         "anime", "Animation / 3D",
-        "Real-ESRGAN AnimeVideo v3. Made for anime, cartoons, 3D renders and games: "
+        "Real-ESRGAN AnimeVideo v3. Made for anime, cartoons, 3D renders, games and art: "
         "crisp lines, clean flat colours, temporally stable. Fastest.",
         "realesr-animevideov3", (2, 3, 4)),
     "anime_detail": Style(
@@ -100,24 +100,37 @@ def _even(x: float) -> int:
 
 
 def make_plan(info: VideoInfo, target: str, style: Style) -> Plan:
-    t = TARGETS[target]
-    # Use the display aspect ratio (handles anamorphic DVD etc.).
-    dw, dh = info.display_width, float(info.height)
-    if dw >= dh:          # landscape: target applies to height
-        out_h = t
-        out_w = _even(dw * t / dh)
-    else:                 # portrait: target applies to width (the short side)
-        out_w = t
-        out_h = _even(dh * t / dw)
-    short_src = min(info.width, info.height)
+    return make_plan_dims(info.width, info.height, target, style, float(info.sar), even=True)
+
+
+def make_plan_dims(w: int, h: int, target: str, style: Style, sar: float = 1.0,
+                   even: bool = True) -> Plan:
+    """Output size for a w×h source.
+
+    target is a resolution ("1080p", "1440p", "4K": applied to the short side, aspect kept)
+    or a factor ("2x", "3x", "4x").
+    """
+    rnd = _even if even else (lambda x: max(1, int(round(x))))
+    dw, dh = w * sar, float(h)
+    if target.endswith("x"):
+        k = float(target[:-1])
+        out_w, out_h = rnd(dw * k), rnd(dh * k)
+    else:
+        t = TARGETS[target]
+        if dw >= dh:          # landscape: target applies to height
+            out_h = t
+            out_w = rnd(dw * t / dh)
+        else:                 # portrait: target applies to width (the short side)
+            out_w = t
+            out_h = rnd(dh * t / dw)
+    short_src = min(w, h)
     short_out = min(out_w, out_h)
     scale = style.scales[-1]
     for s in style.scales:
         if short_src * s >= short_out * 0.98:
             scale = s
             break
-    return Plan(info.width, info.height, out_w, out_h, scale,
-                info.width * scale, info.height * scale)
+    return Plan(w, h, out_w, out_h, scale, w * scale, h * scale)
 
 
 # --------------------------------------------------------------------------- #
@@ -148,6 +161,7 @@ class Progress:
     eta: float | None = None
     elapsed: float = 0.0
     message: str = ""
+    kind: str = "video"   # "video" | "image"
 
     @property
     def fraction(self) -> float:
@@ -658,7 +672,7 @@ def _unique_path(p: Path) -> Path:
         i += 1
 
 
-def default_output_name(source: Path, target: str, style: str) -> str:
+def default_output_name(source: Path, target: str, style: str, ext: str = ".mp4") -> str:
     tag = {"live": "live", "anime": "anim", "anime_detail": "animHQ"}.get(style, style)
     stem = re.sub(r"[\\/:*?\"<>|]+", "_", source.stem)
-    return f"{stem}_{target}_{tag}.mp4"
+    return f"{stem}_{target}_{tag}{ext}"

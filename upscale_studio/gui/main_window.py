@@ -8,9 +8,9 @@ from PySide6.QtWidgets import (QButtonGroup, QFrame, QHBoxLayout, QMainWindow, Q
                                QPushButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from .. import APP_NAME, __version__
-from ..engine import JobResult
 from ..library import Library
-from ..media import VIDEO_EXTENSIONS
+from ..image_engine import ImageBatchResult
+from ..media import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
 from ..paths import Tools
 from ..settings import Settings
 from .library_page import LibraryPage, open_in_explorer
@@ -44,7 +44,7 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(0)
         sl.addWidget(label("◆ " + APP_NAME, "Brand"))
-        sl.addWidget(label("Offline AI video upscaler", "BrandSub"))
+        sl.addWidget(label("Offline AI video & picture upscaler", "BrandSub"))
         self.nav = QButtonGroup(self)
         self.btn_up = QPushButton("⬆   Upscale")
         self.btn_lib = QPushButton("▦   Library")
@@ -96,7 +96,10 @@ class MainWindow(QMainWindow):
     def set_progress_title(self, frac: float | None):
         self.setWindowTitle(APP_NAME if frac is None else f"{frac * 100:.0f}% · {APP_NAME}")
 
-    def _on_job_finished(self, res: JobResult):
+    def _on_job_finished(self, res):
+        if isinstance(res, ImageBatchResult):
+            self._on_images_finished(res)
+            return
         cfg = self.upscale_page.last_cfg
         self.library.register(res.output, source=str(res.info.path),
                               style=cfg.style if cfg else "", target=cfg.target if cfg else "")
@@ -117,27 +120,45 @@ class MainWindow(QMainWindow):
         elif box.clickedButton() is b_dir:
             open_in_explorer(res.output)
 
-    # drag & drop a video anywhere on the window
+    def _on_images_finished(self, res: ImageBatchResult):
+        from PySide6.QtWidgets import QApplication
+        from .upscale_page import ImageResultDialog
+        cfg = self.upscale_page.last_cfg
+        for it in res.items:
+            self.library.register(it.output, source=str(it.source),
+                                  style=cfg.style if cfg else "", target=cfg.target if cfg else "")
+        self.library_page.on_new_video(res.items[-1].output)
+        QApplication.alert(self)
+        dlg = ImageResultDialog(self, res)
+        r = dlg.exec()
+        if r == ImageResultDialog.SHOW_LIBRARY:
+            self.library_page.on_new_video(dlg.current.output)
+            self.go(1)
+        elif r == ImageResultDialog.OPEN_FOLDER:
+            open_in_explorer(dlg.current.output)
+
+    # drag & drop a video or pictures anywhere on the window
     def dragEnterEvent(self, e):
-        if self._dropped_video(e):
+        if self._dropped_files(e):
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        p = self._dropped_video(e)
-        if p:
+        files = self._dropped_files(e)
+        if files:
             self.go(0)
-            self.upscale_page.load_source(p)
+            self.upscale_page.load_sources(files)
 
     @staticmethod
-    def _dropped_video(e) -> Path | None:
+    def _dropped_files(e) -> list[Path]:
         md = e.mimeData()
+        out = []
         if md.hasUrls():
             for u in md.urls():
                 if u.isLocalFile():
                     p = Path(u.toLocalFile())
-                    if p.suffix.lower() in VIDEO_EXTENSIONS:
-                        return p
-        return None
+                    if p.suffix.lower() in VIDEO_EXTENSIONS | IMAGE_EXTENSIONS:
+                        out.append(p)
+        return out
 
     def closeEvent(self, e):
         if self.upscale_page.busy:

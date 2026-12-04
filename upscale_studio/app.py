@@ -59,11 +59,9 @@ def main() -> int:
     win = MainWindow(tools, settings)
     win.show()
     # Open a file passed on the command line / dropped onto the .exe
-    for arg in sys.argv[1:]:
-        p = Path(arg)
-        if p.is_file():
-            win.upscale_page.load_source(p)
-            break
+    files = [Path(a) for a in sys.argv[1:] if Path(a).is_file()]
+    if files:
+        win.upscale_page.load_sources(files)
     rc = app.exec()
     lock.unlock()
     return rc

@@ -64,6 +64,12 @@ def fake_exec(self):
             self.btn_full.click()   # "Looks good: upscale the full video"
         QTimer.singleShot(2500, snap)
         return _orig_exec(self)
+    if isinstance(self, up.ImageResultDialog):
+        def snap_img():
+            self.grab().save(str(shots / "7_picture_result.png"))
+            self.done(up.ImageResultDialog.SHOW_LIBRARY)
+        QTimer.singleShot(2000, snap_img)
+        return _orig_exec(self)
     if isinstance(self, QMessageBox):
         log.append(f"  text: {self.text()}")
         QTimer.singleShot(300, lambda: self.done(0))
@@ -125,6 +131,43 @@ def s5():
 
 def s6():
     win.grab().save(str(shots / "5_library.png"))
+    # ---- pictures ----
+    from PIL import Image
+    d = home / "src"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240",
+                    "-frames:v", "1", str(d / "frame.png")], check=True)
+    im = Image.open(d / "frame.png").convert("RGB").transpose(Image.ROTATE_270)  # stored sideways
+    ex = Image.Exif()
+    ex[0x0112] = 6  # viewer rotates it back upright
+    im.save(d / "Beach photo.jpg", quality=80, exif=ex.tobytes())
+    logo = Image.new("RGBA", (160, 100), (0, 0, 0, 0))
+    for x in range(20, 140):
+        for y in range(20, 80):
+            if (x - 80) ** 2 / 3600 + (y - 50) ** 2 / 900 <= 1:
+                logo.putpixel((x, y), (124, 92, 255, 255))
+    logo.save(d / "logo.png")
+    win.go(0)
+    page.load_sources([d / "Beach photo.jpg", d / "logo.png"])
+    QTimer.singleShot(1500, s7)
+
+
+def s7():
+    assert page.mode == "image" and len(page.images) == 2, (page.mode, page.images)
+    w, h = page.images[0][1:3]
+    log.append(f"picture mode: {len(page.images)} images, first {w}x{h}, button '{page.btn_start.text()}'")
+    win.grab().save(str(shots / "6_pictures_loaded.png"))
+    page.start_full()
+    wait_idle(s8, 3500)
+
+
+def s8():
+    lp = win.library_page
+    log.append(f"library rows after pictures: {lp.model.rowCount()}, on page {win.stack.currentIndex()}")
+    QTimer.singleShot(1500, s9)
+
+
+def s9():
+    win.grab().save(str(shots / "8_library_pictures.png"))
     print("\n".join(log))
     print("stage:", page.stage.text(), "|", page.stats.text())
     out = Path(settings.get("output_dir"))
@@ -145,6 +188,6 @@ def wait_full_started():
 
 
 QTimer.singleShot(4000, wait_full_started)
-QTimer.singleShot(240000, app.quit)  # safety
+QTimer.singleShot(420000, app.quit)  # safety
 app.exec()
 shutil.rmtree(home, ignore_errors=True)

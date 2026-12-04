@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QFont, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider,
@@ -20,6 +20,19 @@ def label(text: str = "", obj: str | None = None, wrap: bool = False) -> QLabel:
         lb.setObjectName(obj)
     lb.setWordWrap(wrap)
     return lb
+
+
+def load_pixmap(path, max_pixels: float = 40e6) -> QPixmap:
+    """Load an image upright (EXIF rotation) and, if huge, scaled down to max_pixels."""
+    QImageReader.setAllocationLimit(0)
+    r = QImageReader(str(path))
+    r.setAutoTransform(True)
+    size = r.size()
+    if size.isValid() and size.width() * size.height() > max_pixels:
+        k = (max_pixels / (size.width() * size.height())) ** 0.5
+        r.setScaledSize(QSize(max(1, int(size.width() * k)), max(1, int(size.height() * k))))
+    img = r.read()
+    return QPixmap.fromImage(img) if not img.isNull() else QPixmap()
 
 
 def card() -> QFrame:
@@ -43,7 +56,7 @@ class ImageView(QLabel):
         self.setStyleSheet(f"color: {style.MUTED};")
 
     def set_image(self, path_or_pix) -> None:
-        pix = path_or_pix if isinstance(path_or_pix, QPixmap) else QPixmap(str(path_or_pix))
+        pix = path_or_pix if isinstance(path_or_pix, QPixmap) else load_pixmap(path_or_pix, 16e6)
         self._pix = pix if not pix.isNull() else None
         self._update()
 
@@ -209,8 +222,8 @@ class CompareView(QWidget):
         self.setToolTip("Drag: move divider · Mouse wheel: zoom · Right-drag: pan · Double-click: reset")
 
     def set_images(self, before: str, after: str):
-        self.before = QPixmap(before)
-        self.after = QPixmap(after)
+        self.before = load_pixmap(before)
+        self.after = load_pixmap(after)
         self.zoom, self.center, self.split = 1.0, QPointF(0.5, 0.5), 0.5
         self.update()
 

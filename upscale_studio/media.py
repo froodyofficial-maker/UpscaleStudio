@@ -16,6 +16,13 @@ VIDEO_EXTENSIONS = {
 }
 
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".jfif"}
+
+
+def is_image(path) -> bool:
+    return Path(path).suffix.lower() in IMAGE_EXTENSIONS
+
+
 class MediaError(RuntimeError):
     pass
 
